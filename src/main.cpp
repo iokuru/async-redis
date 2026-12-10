@@ -1,4 +1,8 @@
+#include "db.hpp"
+#include "resp.hpp"
+
 #include <arpa/inet.h>
+#include <cctype>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
@@ -10,11 +14,13 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <string>
+#include <string_view>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 constexpr int kMaxEvents = 64;
 
@@ -171,7 +177,92 @@ static void flush_client(int epfd, Client* c) {
     }
 }
 
-static void handle_read(int epfd, Client* c) {
+static bool iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void exec_command(Database& db, Client* c, std::vector<std::string>& args) {
+    if (args.empty()) {
+        return;
+    }
+    const std::string& op = args[0];
+
+    if (iequals(op, "ping")) {
+        if (args.size() == 1) {
+            append_simple(c->wbuf, "PONG");
+        } else if (args.size() == 2) {
+            append_bulk(c->wbuf, args[1]);
+        } else {
+            append_error(c->wbuf, "ERR wrong number of arguments for 'ping' command");
+        }
+        return;
+    }
+
+    if (iequals(op, "get")) {
+        if (args.size() != 2) {
+            append_error(c->wbuf, "ERR wrong number of arguments for 'get' command");
+            return;
+        }
+        std::string val;
+        if (db.get(args[1], val)) {
+            append_bulk(c->wbuf, val);
+        } else {
+            append_null(c->wbuf);
+        }
+        return;
+    }
+
+    if (iequals(op, "set")) {
+        if (args.size() != 3) {
+            append_error(c->wbuf, "ERR wrong number of arguments for 'set' command");
+            return;
+        }
+        db.set(std::move(args[1]), std::move(args[2]));
+        append_simple(c->wbuf, "OK");
+        return;
+    }
+
+    if (iequals(op, "del")) {
+        if (args.size() < 2) {
+            append_error(c->wbuf, "ERR wrong number of arguments for 'del' command");
+            return;
+        }
+        long long deleted = 0;
+        for (size_t i = 1; i < args.size(); i++) {
+            if (db.del(args[i])) {
+                deleted++;
+            }
+        }
+        append_int(c->wbuf, deleted);
+        return;
+    }
+
+    if (iequals(op, "keys")) {
+        if (args.size() != 2) {
+            append_error(c->wbuf, "ERR wrong number of arguments for 'keys' command");
+            return;
+        }
+        auto matched = db.keys(args[1]);
+        append_array_hdr(c->wbuf, matched.size());
+        for (const auto& k : matched) {
+            append_bulk(c->wbuf, k);
+        }
+        return;
+    }
+
+    append_error(c->wbuf, "ERR unknown command '" + op.substr(0, 64) + "'");
+}
+
+static void handle_read(int epfd, Database& db, Client* c) {
     char buf[8192];
     for (;;) {
         ssize_t n = read(c->fd.get(), buf, sizeof(buf));
@@ -192,9 +283,29 @@ static void handle_read(int epfd, Client* c) {
         c->rbuf.append(buf, static_cast<size_t>(n));
     }
 
-    if (!c->rbuf.empty()) {
-        c->wbuf.append(c->rbuf);
-        c->rbuf.clear();
+    size_t rpos = 0;
+    std::vector<std::string> args;
+    while (rpos < c->rbuf.size()) {
+        size_t consumed = 0;
+        std::string_view view(c->rbuf.data() + rpos, c->rbuf.size() - rpos);
+        ParseStatus st = parse_resp(view, consumed, args);
+        if (st == ParseStatus::Incomplete) {
+            break;
+        }
+        if (st == ParseStatus::Error) {
+            append_error(c->wbuf, "ERR protocol error");
+            flush_client(epfd, c);
+            c->closed = true;
+            return;
+        }
+        exec_command(db, c, args);
+        rpos += consumed;
+    }
+
+    if (rpos > 0) {
+        c->rbuf.erase(0, rpos);
+    }
+    if (c->wpos < c->wbuf.size()) {
         flush_client(epfd, c);
     }
 }
@@ -262,6 +373,7 @@ int main(int argc, char** argv) {
     std::printf("listening on port %d\n", port);
     std::fflush(stdout);
 
+    Database db;
     ClientMap clients;
     epoll_event events[kMaxEvents];
 
@@ -289,7 +401,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (rev & EPOLLIN) {
-                handle_read(epfd.get(), c);
+                handle_read(epfd.get(), db, c);
             }
             if (!c->closed && (rev & EPOLLOUT)) {
                 flush_client(epfd.get(), c);
