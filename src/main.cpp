@@ -1,4 +1,5 @@
 #include "db.hpp"
+#include "pool.hpp"
 #include "resp.hpp"
 
 #include <arpa/inet.h>
@@ -54,6 +55,7 @@ struct Client {
     std::string rbuf;
     std::string wbuf;
     size_t wpos = 0;
+    int inflight = 0;
     bool closed = false;
 
     explicit Client(UniqueFd f) : fd(std::move(f)) {}
@@ -141,6 +143,9 @@ static void close_client(int epfd, ClientMap& clients, Client* c) {
         c->fd.reset();
     }
     c->closed = true;
+    if (c->inflight > 0) {
+        return;
+    }
     clients.erase(c);
 }
 
@@ -310,6 +315,42 @@ static void handle_read(int epfd, Database& db, Client* c) {
     }
 }
 
+static void handle_completions(int epfd, ThreadPool& pool, ClientMap& clients) {
+    uint64_t val = 0;
+    for (;;) {
+        ssize_t n = read(pool.event_fd(), &val, sizeof(val));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+    }
+
+    auto done = pool.drain_done();
+    for (auto& task : done) {
+        auto* c = static_cast<Client*>(task->client);
+        if (!c) {
+            continue;
+        }
+        c->inflight--;
+        if (c->closed) {
+            if (c->inflight == 0) {
+                clients.erase(c);
+            }
+            continue;
+        }
+        c->wbuf.append(task->reply);
+        flush_client(epfd, c);
+        if (c->closed) {
+            close_client(epfd, clients, c);
+        }
+    }
+}
+
 static void accept_clients(int epfd, int listen_fd, ClientMap& clients) {
     for (;;) {
         UniqueFd cfd(accept(listen_fd, nullptr, nullptr));
@@ -362,10 +403,24 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    ThreadPool pool;
+    if (!pool.init()) {
+        std::fprintf(stderr, "failed to initialize thread pool\n");
+        return 1;
+    }
+
     epoll_event listen_ev{};
     listen_ev.events = EPOLLIN;
     listen_ev.data.ptr = nullptr;
     if (epoll_ctl(epfd.get(), EPOLL_CTL_ADD, listen_fd.get(), &listen_ev) < 0) {
+        std::perror("epoll_ctl");
+        return 1;
+    }
+
+    epoll_event pool_ev{};
+    pool_ev.events = EPOLLIN;
+    pool_ev.data.ptr = &pool;
+    if (epoll_ctl(epfd.get(), EPOLL_CTL_ADD, pool.event_fd(), &pool_ev) < 0) {
         std::perror("epoll_ctl");
         return 1;
     }
@@ -390,6 +445,10 @@ int main(int argc, char** argv) {
         for (int i = 0; i < nfds; i++) {
             if (events[i].data.ptr == nullptr) {
                 accept_clients(epfd.get(), listen_fd.get(), clients);
+                continue;
+            }
+            if (events[i].data.ptr == &pool) {
+                handle_completions(epfd.get(), pool, clients);
                 continue;
             }
 
