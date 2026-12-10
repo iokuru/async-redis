@@ -78,12 +78,9 @@ std::deque<std::unique_ptr<Task>> ThreadPool::drain_done() {
     return drained;
 }
 
-void ThreadPool::shutdown() {
+void ThreadPool::stop_workers() {
     {
         std::lock_guard<std::mutex> lock(work_lock_);
-        if (stop_ && workers_.empty() && event_fd_ < 0) {
-            return;
-        }
         stop_ = true;
     }
     work_cv_.notify_all();
@@ -94,6 +91,10 @@ void ThreadPool::shutdown() {
         }
     }
     workers_.clear();
+}
+
+void ThreadPool::shutdown() {
+    stop_workers();
 
     auto leftover = drain_done();
     leftover.clear();

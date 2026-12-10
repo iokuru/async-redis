@@ -30,6 +30,7 @@ public:
     bool init();
     bool submit(std::unique_ptr<Task> task);
     std::deque<std::unique_ptr<Task>> drain_done();
+    void stop_workers();
     void shutdown();
 
     int event_fd() const { return event_fd_; }

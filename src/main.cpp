@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -26,6 +27,19 @@
 #include <vector>
 
 constexpr int kMaxEvents = 64;
+
+static volatile std::sig_atomic_t g_stop = 0;
+static int g_stop_fd = -1;
+
+static void handle_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+    if (g_stop_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t r = write(g_stop_fd, &one, sizeof(one));
+        (void)r;
+    }
+}
 
 struct UniqueFd {
     int fd = -1;
@@ -377,7 +391,8 @@ static void handle_read(int epfd, Database& db, ThreadPool& pool, Client* c) {
     process_client_input(epfd, db, pool, c);
 }
 
-static void handle_completions(int epfd, Database& db, ThreadPool& pool, ClientMap& clients) {
+static void handle_completions(int epfd, Database& db, ThreadPool& pool, ClientMap& clients,
+                               bool shutting_down) {
     uint64_t val = 0;
     for (;;) {
         ssize_t n = read(pool.event_fd(), &val, sizeof(val));
@@ -407,7 +422,7 @@ static void handle_completions(int epfd, Database& db, ThreadPool& pool, ClientM
         }
         c->wbuf.append(task->reply);
         flush_client(epfd, c);
-        if (!c->closed && c->inflight == 0 && !c->rbuf.empty()) {
+        if (!shutting_down && !c->closed && c->inflight == 0 && !c->rbuf.empty()) {
             process_client_input(epfd, db, pool, c);
         }
         if (c->closed) {
@@ -457,6 +472,21 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    UniqueFd stop_fd(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+    if (!stop_fd) {
+        std::perror("eventfd");
+        return 1;
+    }
+    g_stop_fd = stop_fd.get();
+
+    struct sigaction sa{};
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGINT, &sa, nullptr) < 0 || sigaction(SIGTERM, &sa, nullptr) < 0) {
+        std::perror("sigaction");
+        return 1;
+    }
+
     UniqueFd listen_fd = create_listener(port);
     if (!listen_fd) {
         return 1;
@@ -490,6 +520,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    epoll_event stop_ev{};
+    stop_ev.events = EPOLLIN;
+    stop_ev.data.ptr = &g_stop_fd;
+    if (epoll_ctl(epfd.get(), EPOLL_CTL_ADD, stop_fd.get(), &stop_ev) < 0) {
+        std::perror("epoll_ctl");
+        return 1;
+    }
+
     std::printf("listening on port %d\n", port);
     std::fflush(stdout);
 
@@ -497,7 +535,7 @@ int main(int argc, char** argv) {
     ClientMap clients;
     epoll_event events[kMaxEvents];
 
-    for (;;) {
+    while (!g_stop) {
         int nfds = epoll_wait(epfd.get(), events, kMaxEvents, -1);
         if (nfds < 0) {
             if (errno == EINTR) {
@@ -508,12 +546,17 @@ int main(int argc, char** argv) {
         }
 
         for (int i = 0; i < nfds; i++) {
+            if (events[i].data.ptr == &g_stop_fd) {
+                uint64_t v = 0;
+                while (read(stop_fd.get(), &v, sizeof(v)) == sizeof(v)) {}
+                break;
+            }
             if (events[i].data.ptr == nullptr) {
                 accept_clients(epfd.get(), listen_fd.get(), clients);
                 continue;
             }
             if (events[i].data.ptr == &pool) {
-                handle_completions(epfd.get(), db, pool, clients);
+                handle_completions(epfd.get(), db, pool, clients, false);
                 continue;
             }
 
@@ -535,5 +578,14 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    epoll_ctl(epfd.get(), EPOLL_CTL_DEL, listen_fd.get(), nullptr);
+    listen_fd.reset();
+
+    pool.stop_workers();
+    handle_completions(epfd.get(), db, pool, clients, true);
+    clients.clear();
+    pool.shutdown();
+    g_stop_fd = -1;
     return 0;
 }
