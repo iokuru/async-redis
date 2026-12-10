@@ -94,6 +94,7 @@ bool glob_match(std::string_view pat, std::string_view str) {
 }
 
 bool Database::get(const std::string& key, std::string& out) const {
+    std::lock_guard<std::mutex> lock(mu_);
     auto it = store_.find(key);
     if (it == store_.end()) {
         return false;
@@ -103,19 +104,30 @@ bool Database::get(const std::string& key, std::string& out) const {
 }
 
 void Database::set(std::string key, std::string val) {
+    std::lock_guard<std::mutex> lock(mu_);
     store_.insert_or_assign(std::move(key), std::move(val));
 }
 
 bool Database::del(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mu_);
     return store_.erase(key) > 0;
 }
 
 std::vector<std::string> Database::keys(std::string_view pattern) const {
+    std::vector<std::string> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        snapshot.reserve(store_.size());
+        for (const auto& [k, v] : store_) {
+            (void)v;
+            snapshot.push_back(k);
+        }
+    }
+
     std::vector<std::string> matched;
-    for (const auto& [k, v] : store_) {
-        (void)v;
+    for (auto& k : snapshot) {
         if (glob_match(pattern, k)) {
-            matched.push_back(k);
+            matched.push_back(std::move(k));
         }
     }
     return matched;

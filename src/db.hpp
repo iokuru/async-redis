@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -13,6 +14,7 @@ public:
     std::vector<std::string> keys(std::string_view pattern) const;
 
 private:
+    mutable std::mutex mu_;
     std::unordered_map<std::string, std::string> store_;
 };
 

@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <string_view>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
@@ -195,7 +197,53 @@ static bool iequals(std::string_view a, std::string_view b) {
     return true;
 }
 
-static void exec_command(Database& db, Client* c, std::vector<std::string>& args) {
+static bool parse_double(const std::string& s, double& out) {
+    if (s.empty()) {
+        return false;
+    }
+    char* end = nullptr;
+    errno = 0;
+    double val = std::strtod(s.c_str(), &end);
+    if (errno != 0 || *end != '\0' || val < 0.0) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+static void submit_keys(Database& db, ThreadPool& pool, Client* c, std::vector<std::string>& args) {
+    auto task = std::make_unique<Task>();
+    task->client = c;
+    task->args = std::move(args);
+    task->fn = [&db](Task& t) {
+        auto matched = db.keys(t.args[1]);
+        append_array_hdr(t.reply, matched.size());
+        for (const auto& k : matched) {
+            append_bulk(t.reply, k);
+        }
+    };
+    if (pool.submit(std::move(task))) {
+        c->inflight++;
+    } else {
+        append_error(c->wbuf, "ERR server shutting down");
+    }
+}
+
+static void submit_debug_sleep(ThreadPool& pool, Client* c, double seconds) {
+    auto task = std::make_unique<Task>();
+    task->client = c;
+    task->fn = [seconds](Task& t) {
+        std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+        append_simple(t.reply, "OK");
+    };
+    if (pool.submit(std::move(task))) {
+        c->inflight++;
+    } else {
+        append_error(c->wbuf, "ERR server shutting down");
+    }
+}
+
+static void exec_command(Database& db, ThreadPool& pool, Client* c, std::vector<std::string>& args) {
     if (args.empty()) {
         return;
     }
@@ -256,18 +304,56 @@ static void exec_command(Database& db, Client* c, std::vector<std::string>& args
             append_error(c->wbuf, "ERR wrong number of arguments for 'keys' command");
             return;
         }
-        auto matched = db.keys(args[1]);
-        append_array_hdr(c->wbuf, matched.size());
-        for (const auto& k : matched) {
-            append_bulk(c->wbuf, k);
+        submit_keys(db, pool, c, args);
+        return;
+    }
+
+    if (iequals(op, "debug") && args.size() >= 2 && iequals(args[1], "sleep")) {
+        if (args.size() != 3) {
+            append_error(c->wbuf, "ERR wrong number of arguments for 'debug sleep' command");
+            return;
         }
+        double seconds = 0.0;
+        if (!parse_double(args[2], seconds)) {
+            append_error(c->wbuf, "ERR invalid sleep duration");
+            return;
+        }
+        submit_debug_sleep(pool, c, seconds);
         return;
     }
 
     append_error(c->wbuf, "ERR unknown command '" + op.substr(0, 64) + "'");
 }
 
-static void handle_read(int epfd, Database& db, Client* c) {
+static void process_client_input(int epfd, Database& db, ThreadPool& pool, Client* c) {
+    size_t rpos = 0;
+    std::vector<std::string> args;
+    while (c->inflight == 0 && rpos < c->rbuf.size()) {
+        size_t consumed = 0;
+        std::string_view view(c->rbuf.data() + rpos, c->rbuf.size() - rpos);
+        ParseStatus st = parse_resp(view, consumed, args);
+        if (st == ParseStatus::Incomplete) {
+            break;
+        }
+        if (st == ParseStatus::Error) {
+            append_error(c->wbuf, "ERR protocol error");
+            flush_client(epfd, c);
+            c->closed = true;
+            return;
+        }
+        exec_command(db, pool, c, args);
+        rpos += consumed;
+    }
+
+    if (rpos > 0) {
+        c->rbuf.erase(0, rpos);
+    }
+    if (c->wpos < c->wbuf.size()) {
+        flush_client(epfd, c);
+    }
+}
+
+static void handle_read(int epfd, Database& db, ThreadPool& pool, Client* c) {
     char buf[8192];
     for (;;) {
         ssize_t n = read(c->fd.get(), buf, sizeof(buf));
@@ -288,34 +374,10 @@ static void handle_read(int epfd, Database& db, Client* c) {
         c->rbuf.append(buf, static_cast<size_t>(n));
     }
 
-    size_t rpos = 0;
-    std::vector<std::string> args;
-    while (rpos < c->rbuf.size()) {
-        size_t consumed = 0;
-        std::string_view view(c->rbuf.data() + rpos, c->rbuf.size() - rpos);
-        ParseStatus st = parse_resp(view, consumed, args);
-        if (st == ParseStatus::Incomplete) {
-            break;
-        }
-        if (st == ParseStatus::Error) {
-            append_error(c->wbuf, "ERR protocol error");
-            flush_client(epfd, c);
-            c->closed = true;
-            return;
-        }
-        exec_command(db, c, args);
-        rpos += consumed;
-    }
-
-    if (rpos > 0) {
-        c->rbuf.erase(0, rpos);
-    }
-    if (c->wpos < c->wbuf.size()) {
-        flush_client(epfd, c);
-    }
+    process_client_input(epfd, db, pool, c);
 }
 
-static void handle_completions(int epfd, ThreadPool& pool, ClientMap& clients) {
+static void handle_completions(int epfd, Database& db, ThreadPool& pool, ClientMap& clients) {
     uint64_t val = 0;
     for (;;) {
         ssize_t n = read(pool.event_fd(), &val, sizeof(val));
@@ -345,6 +407,9 @@ static void handle_completions(int epfd, ThreadPool& pool, ClientMap& clients) {
         }
         c->wbuf.append(task->reply);
         flush_client(epfd, c);
+        if (!c->closed && c->inflight == 0 && !c->rbuf.empty()) {
+            process_client_input(epfd, db, pool, c);
+        }
         if (c->closed) {
             close_client(epfd, clients, c);
         }
@@ -448,7 +513,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (events[i].data.ptr == &pool) {
-                handle_completions(epfd.get(), pool, clients);
+                handle_completions(epfd.get(), db, pool, clients);
                 continue;
             }
 
@@ -460,7 +525,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (rev & EPOLLIN) {
-                handle_read(epfd.get(), db, c);
+                handle_read(epfd.get(), db, pool, c);
             }
             if (!c->closed && (rev & EPOLLOUT)) {
                 flush_client(epfd.get(), c);
